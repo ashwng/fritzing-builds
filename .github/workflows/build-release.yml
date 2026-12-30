@@ -1,0 +1,172 @@
+name: Build latest Fritzing release
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 8 * * 1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fritzing-release-build
+  cancel-in-progress: false
+
+jobs:
+  upstream-release:
+    name: Find latest upstream release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      release_tag: ${{ steps.release.outputs.release_tag }}
+    steps:
+      - name: Resolve upstream release tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh api repos/fritzing/fritzing-app/releases/latest --jq .tag_name)"
+          if [ -z "$tag" ]; then
+            echo "Could not determine the latest Fritzing release tag." >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release_tag=fritzing-$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build on ${{ matrix.os }}
+    needs: upstream-release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: macos-15-intel
+            platform: macos
+          - os: windows-2022
+            platform: windows
+    steps:
+      - name: Check out upstream release
+        uses: actions/checkout@v4
+        with:
+          repository: fritzing/fritzing-app
+          ref: ${{ needs.upstream-release.outputs.tag }}
+          path: fritzing-app
+
+      - name: Build Linux release archive
+        if: matrix.platform == 'linux'
+        working-directory: fritzing-app
+        env:
+          TRAVIS: "true"
+          TRAVIS_BUILD_NUMBER: ${{ github.run_number }}
+        run: docker/release-linux.sh bionic "${{ needs.upstream-release.outputs.tag }}"
+
+      - name: Set up Qt
+        if: matrix.platform != 'linux'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "5.15.2"
+          host: ${{ matrix.platform == 'windows' && 'windows' || 'mac' }}
+          target: desktop
+          arch: ${{ matrix.platform == 'windows' && 'win64_msvc2019_64' || 'clang_64' }}
+          modules: "qtserialport qtsvg"
+          cache: true
+
+      - name: Set up macOS dependencies
+        if: matrix.platform == 'macos'
+        run: |
+          brew install boost cmake openssl@3
+          git clone --depth 1 --branch v0.28.1 https://github.com/libgit2/libgit2.git libgit2
+          cmake -S libgit2 -B libgit2/build \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DUSE_SSH=OFF \
+            -DUSE_HTTPS=OpenSSL \
+            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+          cmake --build libgit2/build --parallel
+
+      - name: Build and package macOS release
+        if: matrix.platform == 'macos'
+        working-directory: fritzing-app
+        env:
+          RELEASE_TAG: ${{ needs.upstream-release.outputs.tag }}
+        run: |
+          qmake phoenix.pro CONFIG+=release
+          make -j"$(sysctl -n hw.ncpu)"
+          macdeployqt ../release64/Fritzing.app
+          git clone --depth 1 https://github.com/fritzing/fritzing-parts.git
+          mkdir -p ../release
+          cp -R ../release64/Fritzing.app sketches help translations fritzing-parts README.md INSTALL.txt LICENSE.* ../release/
+          ../release64/Fritzing.app/Contents/MacOS/Fritzing \
+            -pp ../release/fritzing-parts \
+            -db ../release/fritzing-parts/parts.db \
+            -f ../release
+          ditto -c -k --sequesterRsrc --keepParent ../release "../fritzing-${RELEASE_TAG}.macos.zip"
+
+      - name: Set up Windows compiler and libgit2
+        if: matrix.platform == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build and package Windows release
+        if: matrix.platform == 'windows'
+        working-directory: fritzing-app
+        env:
+          RELEASE_TAG: ${{ needs.upstream-release.outputs.tag }}
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v0.28.1 https://github.com/libgit2/libgit2.git ../libgit2
+          cmake -S ../libgit2 -B ../libgit2/build64 -G "Visual Studio 17 2022" -A x64 `
+            -DBUILD_SHARED_LIBS=ON -DUSE_HTTPS=WinHTTP -DUSE_SSH=OFF -DBUILD_TESTS=OFF
+          cmake --build ../libgit2/build64 --config Release
+          New-Item -ItemType Directory -Force ../libgit2/build64/Release | Out-Null
+          Copy-Item (Get-ChildItem ../libgit2/build64 -Filter git2.lib -Recurse | Select-Object -First 1).FullName ../libgit2/build64/Release/git2.lib
+          $git2Dll = Get-ChildItem ../libgit2/build64 -Filter git2.dll -Recurse | Select-Object -First 1
+          qmake phoenix.pro "QMAKE_TARGET.arch=x86_64"
+          nmake release
+          $stage = Join-Path $PWD "release"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item ../release64/Fritzing.exe $stage
+          windeployqt --release --no-translations --dir $stage (Join-Path $stage "Fritzing.exe")
+          Copy-Item $git2Dll.FullName $stage
+          git clone --depth 1 https://github.com/fritzing/fritzing-parts.git (Join-Path $stage "fritzing-parts")
+          Copy-Item -Recurse sketches, help, translations README.md INSTALL.txt LICENSE.* $stage
+          & (Join-Path $stage "Fritzing.exe") -pp (Join-Path $stage "fritzing-parts") -db (Join-Path $stage "fritzing-parts\parts.db")
+          Compress-Archive -Path "$stage\*" -DestinationPath "..\fritzing-$env:RELEASE_TAG.windows.zip" -Force
+
+      - name: Upload build archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: ${{ matrix.platform == 'linux' && 'fritzing-app/fritzing-*' || 'fritzing-*' }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - upstream-release
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download platform archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.upstream-release.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.upstream-release.outputs.tag }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --repo "$REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --repo "$REPOSITORY" \
+              --title "Fritzing $UPSTREAM_TAG" \
+              --notes "Builds of the [Fritzing $UPSTREAM_TAG release](https://github.com/fritzing/fritzing-app/releases/tag/$UPSTREAM_TAG)."
+          fi
