@@ -1,0 +1,558 @@
+name: Build Fritzing
+
+# Place this file at .github/workflows/build-fritzing.yml.
+# Works both in a fritzing-app fork and in a separate build repository.
+on:
+  push:
+    branches: [main, master, develop]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master, develop]
+  workflow_dispatch:
+    inputs:
+      app_ref:
+        description: 'Fritzing branch, tag or SHA (blank = this fork commit, or upstream develop)'
+        required: false
+        type: string
+      parts_ref:
+        description: 'fritzing-parts branch, tag or SHA'
+        default: develop
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fritzing-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+# Versions expected by the current upstream develop branch's pri/*detect.pri.
+# Update these together when building a source revision with different requirements.
+env:
+  QT_VERSION: '6.8.3'
+  BOOST_VERSION: '1.85.0'
+  BOOST_DIR: boost_1_85_0
+  LIBGIT2_VERSION: '1.7.1'
+  QUAZIP_VERSION: '1.4'
+  CLIPPER_VERSION: '6.4.2'
+  SVGPP_VERSION: '1.3.1'
+  NGSPICE_VERSION: '42'
+  ZLIB_VERSION: '1.3.1'
+
+jobs:
+  source:
+    name: Resolve source revisions
+    runs-on: ubuntu-24.04
+    outputs:
+      app_repository: ${{ steps.select.outputs.repository }}
+      app_sha: ${{ steps.revisions.outputs.app_sha }}
+      parts_sha: ${{ steps.revisions.outputs.parts_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: workflow-repo
+          persist-credentials: false
+
+      - name: Select source repository
+        id: select
+        env:
+          REQUESTED_REF: ${{ inputs.app_ref }}
+        run: |
+          if [[ -f workflow-repo/phoenix.pro ]]; then
+            echo "repository=$GITHUB_REPOSITORY" >> "$GITHUB_OUTPUT"
+            echo "ref=${REQUESTED_REF:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          else
+            echo "repository=fritzing/fritzing-app" >> "$GITHUB_OUTPUT"
+            echo "ref=${REQUESTED_REF:-develop}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.select.outputs.repository }}
+          ref: ${{ steps.select.outputs.ref }}
+          path: fritzing-app
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: fritzing/fritzing-parts
+          ref: ${{ inputs.parts_ref || 'develop' }}
+          path: fritzing-parts
+          persist-credentials: false
+
+      - name: Record immutable source commits
+        id: revisions
+        run: |
+          echo "app_sha=$(git -C fritzing-app rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "parts_sha=$(git -C fritzing-parts rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Archive exact application and parts source
+        env:
+          APP_REPO: ${{ steps.select.outputs.repository }}
+          APP_SHA: ${{ steps.revisions.outputs.app_sha }}
+          PARTS_SHA: ${{ steps.revisions.outputs.parts_sha }}
+        run: |
+          mkdir -p source/fritzing-app source/fritzing-parts dist
+          git -C fritzing-app archive HEAD | tar -xf - -C source/fritzing-app
+          git -C fritzing-parts archive HEAD | tar -xf - -C source/fritzing-parts
+          cp workflow-repo/.github/workflows/build-fritzing.yml source/
+          printf 'Application: https://github.com/%s/tree/%s\nParts: https://github.com/fritzing/fritzing-parts/tree/%s\nQt: %s\nBoost: %s\nlibgit2: %s\nQuaZip: %s\nClipper: %s\nSVG++: %s\nngspice: %s (macOS uses Homebrew libngspice)\nzlib (Windows): %s\n' \
+            "$APP_REPO" "$APP_SHA" "$PARTS_SHA" "$QT_VERSION" "$BOOST_VERSION" \
+            "$LIBGIT2_VERSION" "$QUAZIP_VERSION" "$CLIPPER_VERSION" "$SVGPP_VERSION" \
+            "$NGSPICE_VERSION" "$ZLIB_VERSION" > source/BUILD-SOURCES.txt
+          tar -czf dist/Fritzing-source.tar.gz -C source .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fritzing-source
+          path: dist/Fritzing-source.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: source
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux-x86_64
+            runner: ubuntu-24.04
+            qt-host: linux
+            qt-arch: linux_gcc_64
+          - platform: Windows-x86_64
+            runner: windows-2022
+            qt-host: windows
+            qt-arch: win64_msvc2022_64
+          - platform: macOS-arm64
+            runner: macos-15
+            qt-host: mac
+            qt-arch: clang_64
+          - platform: macOS-x86_64
+            runner: macos-15-intel
+            qt-host: mac
+            qt-arch: clang_64
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Enable long paths on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.source.outputs.app_repository }}
+          ref: ${{ needs.source.outputs.app_sha }}
+          path: fritzing-app
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: fritzing/fritzing-parts
+          ref: ${{ needs.source.outputs.parts_sha }}
+          path: fritzing-parts
+          persist-credentials: false
+
+      - name: Linux build and GUI runtime dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config libssl-dev zlib1g-dev \
+            libgl1-mesa-dev libglu1-mesa-dev libegl1-mesa-dev libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-xinerama0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1 libfontconfig1 \
+            libngspice0-dev ngspice xvfb xauth p7zip-full
+
+      - name: macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install ninja p7zip libngspice
+
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: ${{ matrix.qt-host }}
+          target: desktop
+          arch: ${{ matrix.qt-arch }}
+          modules: qtserialport qt5compat
+          cache: true
+
+      - name: Download Boost, SVG++ and Clipper
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 3 "https://archives.boost.io/release/$BOOST_VERSION/source/$BOOST_DIR.tar.gz" -o boost.tar.gz
+          tar -xzf boost.tar.gz
+          curl -fLsS --retry 3 "https://github.com/svgpp/svgpp/archive/refs/tags/v$SVGPP_VERSION.tar.gz" -o svgpp.tar.gz
+          tar -xzf svgpp.tar.gz
+          curl -fLsS --retry 3 "https://sourceforge.net/projects/polyclipping/files/clipper_ver$CLIPPER_VERSION.zip/download" -o clipper.zip
+          7z x clipper.zip -oclipper-src -y
+          mkdir -p clipper-cmake
+          cpp="$(find clipper-src -name clipper.cpp -print -quit)"
+          test -f "$cpp"
+          cp "$cpp" "$(dirname "$cpp")/clipper.hpp" clipper-cmake/
+          cat > clipper-cmake/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(Polyclipping LANGUAGES CXX)
+          add_library(polyclipping STATIC clipper.cpp)
+          set_target_properties(polyclipping PROPERTIES POSITION_INDEPENDENT_CODE ON)
+          install(TARGETS polyclipping ARCHIVE DESTINATION lib)
+          install(FILES clipper.hpp DESTINATION include/polyclipping)
+          EOF
+          cmake -S clipper-cmake -B clipper-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build clipper-build
+          cmake --install clipper-build --prefix "$PWD/Clipper1-$CLIPPER_VERSION"
+
+      - name: Build zlib (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --depth 1 --branch "v$env:ZLIB_VERSION" https://github.com/madler/zlib.git zlib-src
+          cmake -S zlib-src -B zlib-build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$env:GITHUB_WORKSPACE/zlib" -DZLIB_BUILD_EXAMPLES=OFF
+          cmake --build zlib-build
+          cmake --install zlib-build --prefix "$env:GITHUB_WORKSPACE/zlib"
+          if (!(Test-Path zlib/lib/zlibstatic.lib)) { throw 'zlibstatic.lib not found' }
+
+      - name: Build libgit2 and QuaZip (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "v$LIBGIT2_VERSION" https://github.com/libgit2/libgit2.git libgit2-src
+          shared=ON
+          tls=OpenSSL
+          if [[ "$RUNNER_OS" == macOS ]]; then shared=OFF; tls=SecureTransport; fi
+          cmake -S libgit2-src -B libgit2-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_SHARED_LIBS="$shared" -DBUILD_TESTS=OFF -DBUILD_CLI=OFF \
+            -DUSE_SSH=OFF -DUSE_NTLMCLIENT=OFF -DUSE_HTTPS="$tls" -DUSE_BUNDLED_ZLIB=OFF
+          cmake --build libgit2-build --parallel 4
+          cmake --install libgit2-build --prefix "$PWD/libgit2-$LIBGIT2_VERSION"
+          git clone --depth 1 --branch "v$QUAZIP_VERSION" https://github.com/stachenov/quazip.git quazip-src
+          cmake -S quazip-src -B quazip-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" -DQUAZIP_QT_MAJOR_VERSION=6 \
+            -DBUILD_SHARED_LIBS=ON -DQUAZIP_ENABLE_TESTS=OFF
+          cmake --build quazip-build --parallel 4
+          cmake --install quazip-build --prefix "$PWD/quazip-$QT_VERSION-${QUAZIP_VERSION}intuisphere"
+
+      - name: Build libgit2 and QuaZip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zlibLib = "$env:GITHUB_WORKSPACE/zlib/lib/zlibstatic.lib"
+          $zlibIncl = "$env:GITHUB_WORKSPACE/zlib/include"
+          git clone --depth 1 --branch "v$env:LIBGIT2_VERSION" https://github.com/libgit2/libgit2.git libgit2-src
+          cmake -S libgit2-src -B libgit2-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTS=OFF -DBUILD_CLI=OFF -DUSE_SSH=OFF -DUSE_HTTPS=WinHTTP -DUSE_BUNDLED_ZLIB=OFF "-DZLIB_LIBRARY=$zlibLib" "-DZLIB_INCLUDE_DIR=$zlibIncl"
+          cmake --build libgit2-build --parallel 4
+          cmake --install libgit2-build --prefix "$env:GITHUB_WORKSPACE/libgit2-$env:LIBGIT2_VERSION"
+          git clone --depth 1 --branch "v$env:QUAZIP_VERSION" https://github.com/stachenov/quazip.git quazip-src
+          cmake -S quazip-src -B quazip-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR" -DQUAZIP_QT_MAJOR_VERSION=6 -DBUILD_SHARED_LIBS=ON -DQUAZIP_ENABLE_TESTS=OFF "-DZLIB_LIBRARY=$zlibLib" "-DZLIB_INCLUDE_DIR=$zlibIncl"
+          cmake --build quazip-build --parallel 4
+          cmake --install quazip-build --prefix "$env:GITHUB_WORKSPACE/quazip-$env:QT_VERSION-${env:QUAZIP_VERSION}intuisphere"
+
+      - name: Set up ngspice headers (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p "ngspice-$NGSPICE_VERSION/include"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            cp -R /usr/include/ngspice "ngspice-$NGSPICE_VERSION/include/"
+          else
+            cp -R "$(brew --prefix libngspice)/include/ngspice" "ngspice-$NGSPICE_VERSION/include/"
+          fi
+
+      - name: Download ngspice shared library (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = $env:NGSPICE_VERSION
+          $file = "ngspice-${v}_dll_64.7z"
+          $root = 'https://sourceforge.net/projects/ngspice/files/ng-spice-rework'
+          foreach ($url in @("$root/old-releases/$v/$file/download", "$root/$v/$file/download")) {
+            curl.exe -fLsS --retry 3 -o ngspice.7z $url
+            if ($LASTEXITCODE -eq 0) { break }
+          }
+          if ($LASTEXITCODE -ne 0) { throw "ngspice $v download failed" }
+          7z x ngspice.7z -ongspice-extract -y
+          if ($LASTEXITCODE -ne 0) { throw 'ngspice extraction failed' }
+          $header = Get-ChildItem ngspice-extract -Recurse -Filter sharedspice.h | Select-Object -First 1
+          if (!$header) { throw 'ngspice headers missing' }
+          $prefix = $header.Directory.Parent.Parent.FullName
+          Copy-Item $prefix "ngspice-$v" -Recurse
+          if (!(Test-Path "ngspice-$v/include/ngspice/sharedspice.h")) { throw 'Unexpected ngspice archive layout' }
+
+      - name: Validate dependency layout
+        run: |
+          set -e
+          test -f "$BOOST_DIR/boost/version.hpp"
+          test -f "svgpp-$SVGPP_VERSION/include/svgpp/svgpp.hpp"
+          test -f "Clipper1-$CLIPPER_VERSION/include/polyclipping/clipper.hpp"
+          test -f "libgit2-$LIBGIT2_VERSION/include/git2.h"
+          test -f "quazip-$QT_VERSION-${QUAZIP_VERSION}intuisphere/include/QuaZip-Qt6-$QUAZIP_VERSION/quazip/quazip.h"
+          test -f "ngspice-$NGSPICE_VERSION/include/ngspice/sharedspice.h"
+          qmake -v
+
+      - name: Compile translations
+        working-directory: fritzing-app
+        run: lrelease phoenix.pro
+
+      - name: Build Fritzing (Linux/macOS)
+        if: runner.os != 'Windows'
+        working-directory: fritzing-app
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Upstream defaults to a universal binary. Our dependencies are native.
+            sed -i.bak "s/^    QMAKE_APPLE_DEVICE_ARCHS = .*/    QMAKE_APPLE_DEVICE_ARCHS = $(uname -m)/" phoenix.pro
+            rm phoenix.pro.bak
+            qmake phoenix.pro "CONFIG+=release" "boost_root=$PWD/../$BOOST_DIR"
+            make -j3 release
+            test -x ../release64/Fritzing.app/Contents/MacOS/Fritzing
+          else
+            qmake phoenix.pro "CONFIG-=debug_and_release" "CONFIG+=release" "boost_root=$PWD/../$BOOST_DIR"
+            make -j4
+            test -x Fritzing
+          fi
+
+      - name: Build Fritzing (Windows)
+        if: runner.os == 'Windows'
+        working-directory: fritzing-app
+        shell: pwsh
+        run: |
+          $root = $env:GITHUB_WORKSPACE.Replace('\','/')
+          qmake phoenix.pro "CONFIG+=release" "boost_root=$root/$env:BOOST_DIR" "INCLUDEPATH+=$root/zlib/include" "LIBS+=-L$root/zlib/lib -lzlibstatic -ladvapi32 -lwinhttp -lcrypt32 -lole32 -lrpcrt4 -lws2_32 -lsecur32"
+          if ($LASTEXITCODE -ne 0) { throw 'qmake failed' }
+          nmake release
+          if ($LASTEXITCODE -ne 0) { throw 'nmake failed' }
+          if (!(Test-Path ../release64/Fritzing.exe)) { throw 'Fritzing.exe missing' }
+
+      - name: Package Linux tarball
+        if: runner.os == 'Linux'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          d="$PWD/package/Fritzing"
+          mkdir -p "$d/lib" dist
+          cp fritzing-app/Fritzing "$d/Fritzing-bin"
+          # Bundle Qt libraries and plugins, retaining symlinks.
+          cp -a "$QT_ROOT_DIR"/lib/libQt6*.so* "$d/lib/"
+          cp -a "libgit2-$LIBGIT2_VERSION"/lib/libgit2.so* "$d/lib/"
+          cp -a "quazip-$QT_VERSION-${QUAZIP_VERSION}intuisphere"/lib/*.so* "$d/lib/"
+          cp -aL /usr/lib/x86_64-linux-gnu/libngspice.so* "$d/lib/"
+          for plugin in platforms imageformats sqldrivers iconengines styles tls xcbglintegrations platformthemes; do
+            if [[ -d "$QT_ROOT_DIR/plugins/$plugin" ]]; then cp -a "$QT_ROOT_DIR/plugins/$plugin" "$d/lib/"; fi
+          done
+          # Only SQLite is needed; optional SQL drivers bring extra dependencies.
+          find "$d/lib/sqldrivers" -type f ! -name libqsqlite.so -delete
+          models="$(find /usr/lib -name analog.cm -print -quit)"
+          if [[ -n "$models" ]]; then cp -a "$(dirname "$models")" "$d/lib/ngspice"; fi
+          for folder in help sketches translations bins; do
+            if [[ -d "fritzing-app/$folder" ]]; then cp -a "fritzing-app/$folder" "$d/"; fi
+          done
+          cp -a fritzing-app/LICENSE* "$d/"
+          cp -a fritzing-parts "$d/parts"
+          find "$d/translations" -name '*.ts' -delete
+          printf '[Paths]\nPlugins = lib\nLibraries = lib\n' > "$d/qt.conf"
+          cat > "$d/Fritzing" <<'EOF'
+          #!/bin/sh
+          set -eu
+          here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export QT_PLUGIN_PATH="$here/lib"
+          exec "$here/Fritzing-bin" "$@"
+          EOF
+          chmod +x "$d/Fritzing"
+          # Verify linked libraries and build the parts database in headless X11.
+          LD_LIBRARY_PATH="$d/lib" ldd "$d/Fritzing-bin" | tee /tmp/fritzing-ldd.txt
+          ! grep -q 'not found' /tmp/fritzing-ldd.txt
+          rm -f "$d/parts/parts.db"
+          timeout 15m xvfb-run -a "$d/Fritzing" --noopengl -pp "$d/parts" -db "$d/parts/parts.db"
+          test "$(stat -c %s "$d/parts/parts.db")" -gt 1000000
+          tar -czf "dist/Fritzing-$PLATFORM.tar.gz" -C package Fritzing
+
+      - name: Package Windows portable ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $d = "$env:GITHUB_WORKSPACE/package/Fritzing"
+          New-Item -ItemType Directory -Force $d, dist | Out-Null
+          Copy-Item release64/Fritzing.exe $d
+          Copy-Item "quazip-$env:QT_VERSION-${env:QUAZIP_VERSION}intuisphere/bin/*.dll" $d
+          windeployqt --release --no-translations "$d/Fritzing.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'windeployqt failed' }
+          $ngspice = "ngspice-$env:NGSPICE_VERSION"
+          Copy-Item "$ngspice/dll-vs/*.dll" $d
+          Copy-Item "$ngspice/lib/ngspice" "$d/ngspice" -Recurse
+          Get-ChildItem "$d/sqldrivers" -File | Where-Object Name -ne qsqlite.dll | Remove-Item
+          foreach ($folder in @('help','sketches','translations','bins')) {
+            if (Test-Path "fritzing-app/$folder") { Copy-Item "fritzing-app/$folder" $d -Recurse }
+          }
+          Copy-Item fritzing-app/LICENSE* $d
+          Copy-Item fritzing-parts "$d/parts" -Recurse -Force
+          Get-ChildItem "$d/translations" -Filter *.ts | Remove-Item
+          $crt = Get-ChildItem "$env:VCToolsRedistDir/x64/Microsoft.VC*.CRT" -Directory | Select-Object -First 1
+          if ($crt) { Copy-Item "$($crt.FullName)/*.dll" $d -Force }
+          $parts = "$d/parts"
+          $db = "$parts/parts.db"
+          Remove-Item $db -ErrorAction SilentlyContinue
+          $proc = Start-Process "$d/Fritzing.exe" -ArgumentList '--noopengl','-pp',"`"$parts`"",'-db',"`"$db`"" -PassThru
+          if (!$proc.WaitForExit(900000)) { $proc.Kill(); throw 'parts.db generation timed out' }
+          if (!(Test-Path $db) -or (Get-Item $db).Length -lt 1000000) { throw 'parts.db generation failed' }
+          Push-Location package
+          7z a -tzip -mx=5 "../dist/Fritzing-$env:PLATFORM.zip" Fritzing
+          if ($LASTEXITCODE -ne 0) { throw 'ZIP creation failed' }
+          Pop-Location
+
+      - name: Package macOS DMG
+        if: runner.os == 'macOS'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          app="$PWD/release64/Fritzing.app"
+          res="$app/Contents/Resources"
+          frameworks="$app/Contents/Frameworks"
+          mkdir -p "$res" "$frameworks" "$app/Contents/lib" dist
+          for folder in help sketches translations bins; do
+            if [[ -d "fritzing-app/$folder" ]]; then cp -R "fritzing-app/$folder" "$res/"; fi
+          done
+          cp fritzing-app/LICENSE* "$res/"
+          cp -R fritzing-parts "$res/parts"
+          find "$res/translations" -name '*.ts' -delete
+          # The app searches Contents/lib for ngspice.
+          ng="$(brew --prefix libngspice)"
+          cp -L "$ng/lib/libngspice.0.dylib" "$app/Contents/lib/"
+          if [[ -d "$ng/lib/ngspice" ]]; then cp -R "$ng/lib/ngspice" "$app/Contents/lib/"; fi
+          # macdeployqt relocates the linked Qt and QuaZip libraries.
+          cp -a "quazip-$QT_VERSION-${QUAZIP_VERSION}intuisphere"/lib/*.dylib "$frameworks/"
+          macdeployqt "$app" -always-overwrite -libpath="$PWD/quazip-$QT_VERSION-${QUAZIP_VERSION}intuisphere/lib"
+          # Bundle and relocate dependencies of the dynamically loaded ngspice library
+          # (macdeployqt only walks the app's linked libraries, not dlopen targets).
+          python3 - "$app/Contents/lib/libngspice.0.dylib" "$app/Contents/lib" <<'PY'
+          import os, pathlib, shutil, subprocess, sys
+          target, dest = map(pathlib.Path, sys.argv[1:])
+          seen = set()
+          def relocate(p):
+              if p in seen:
+                  return
+              seen.add(p)
+              subprocess.run(["codesign", "--remove-signature", str(p)], capture_output=True)
+              subprocess.run(["install_name_tool", "-id", "@loader_path/" + p.name, str(p)], check=True)
+              deps = subprocess.check_output(["otool", "-L", str(p)], text=True).splitlines()[1:]
+              for dep in deps:
+                  name = dep.strip().split(" (", 1)[0]
+                  if not name.startswith(("/opt/homebrew/", "/usr/local/")):
+                      continue
+                  new = dest / pathlib.Path(name).name
+                  if not new.exists():
+                      shutil.copy2(name, new)
+                      relocate(new)
+                  subprocess.run(["install_name_tool", "-change", name, "@loader_path/" + new.name, str(p)], check=True)
+          relocate(target)
+          PY
+          # Ad-hoc signature for local execution (not Developer ID/notarization).
+          codesign --force --deep --sign - "$app"
+          parts="$res/parts"
+          rm -f "$parts/parts.db"
+          python3 - "$app/Contents/MacOS/Fritzing" "$parts" <<'PY'
+          import pathlib, subprocess, sys
+          exe, parts = sys.argv[1:]
+          db = pathlib.Path(parts) / "parts.db"
+          subprocess.run([exe, "--noopengl", "-pp", parts, "-db", str(db)], timeout=900, check=True)
+          assert db.stat().st_size > 1000000, "parts.db is missing or incomplete"
+          PY
+          codesign --force --deep --sign - "$app"
+          hdiutil create -volname Fritzing -srcfolder "$app" -ov -format UDZO "dist/Fritzing-$PLATFORM.dmg"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Add build provenance
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          APP_SHA: ${{ needs.source.outputs.app_sha }}
+          PARTS_SHA: ${{ needs.source.outputs.parts_sha }}
+          APP_REPO: ${{ needs.source.outputs.app_repository }}
+        run: |
+          python - <<'PY'
+          import hashlib, os, pathlib, platform, subprocess
+          p = pathlib.Path("dist")
+          platform_name = os.environ["PLATFORM"]
+          packages = sorted(x for x in p.iterdir() if x.is_file())
+          assert packages, "No build package was generated"
+          manifest = p / f"Fritzing-{platform_name}-build.txt"
+          keys = ["APP_REPO", "APP_SHA", "PARTS_SHA", "QT_VERSION", "BOOST_VERSION",
+                  "LIBGIT2_VERSION", "QUAZIP_VERSION", "CLIPPER_VERSION",
+                  "SVGPP_VERSION", "NGSPICE_VERSION", "ZLIB_VERSION"]
+          with manifest.open("w", encoding="utf-8") as out:
+              for k in keys:
+                  out.write(f"{k}={os.environ[k]}\n")
+              out.write(f"HOST={platform.platform()}\n")
+              if os.environ["RUNNER_OS"] == "macOS":
+                  out.write(subprocess.check_output(["brew", "list", "--versions", "libngspice"], text=True))
+              for package in packages:
+                  with package.open("rb") as f:
+                      digest = hashlib.file_digest(f, "sha256").hexdigest()
+                  out.write(f"{digest}  {package.name}\n")
+          PY
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fritzing-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub release
+    needs: [source, build]
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fritzing-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Create checksums
+        working-directory: release-assets
+        run: sha256sum Fritzing-* > SHA256SUMS.txt
+
+      - name: Publish or update release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          APP_SHA: ${{ needs.source.outputs.app_sha }}
+          PARTS_SHA: ${{ needs.source.outputs.parts_sha }}
+          APP_REPO: ${{ needs.source.outputs.app_repository }}
+        run: |
+          notes=$(printf 'Unofficial Fritzing builds.\n\nApplication: https://github.com/%s/tree/%s\nParts: https://github.com/fritzing/fritzing-parts/tree/%s\n\nIncludes build workflow, application/parts source and checksums. macOS binaries are not notarized. Linux targets Ubuntu 24.04 or compatible systems.\n' "$APP_REPO" "$APP_SHA" "$PARTS_SHA")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --verify-tag --title "Fritzing $TAG" --notes "$notes"
+          fi
